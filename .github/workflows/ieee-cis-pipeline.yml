@@ -1,6 +1,6 @@
 name: IEEE-CIS download, validate, Parquet and R2
 
-on:
+"on":
   workflow_dispatch:
   push:
     paths:
