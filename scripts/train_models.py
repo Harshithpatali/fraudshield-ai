@@ -271,7 +271,7 @@ def main():
     con = duckdb.connect()
     test_df = con.execute(f"SELECT TransactionID, TransactionDT FROM read_parquet('{str(local_test)}')").df()
     con.close()
-        (WORK / "test_scoring_status.json").write_text(json.dumps({
+    (WORK / "test_scoring_status.json").write_text(json.dumps({
         "status": "deferred",
         "reason": "The current milestone validates model training and evaluation. A shared train/test feature builder is required before producing competition test scores.",
         "selected_model": winner,
