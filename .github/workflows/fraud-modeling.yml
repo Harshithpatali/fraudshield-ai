@@ -5,6 +5,8 @@ name: FraudShield model training and evaluation
   push:
     paths:
       - "scripts/train_models.py"
+      - "scripts/features.py"
+      - "scripts/score_competition_test.py"
       - ".github/workflows/fraud-modeling.yml"
       - "requirements.txt"
 
@@ -23,7 +25,9 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install modelling dependencies
-        run: python -m pip install --disable-pip-version-check "boto3>=1.35,<2" "duckdb>=1.1,<2" "numpy>=1.26,<3" "pandas>=2.2,<3" "scikit-learn>=1.5,<2" "joblib>=1.4,<2" "lightgbm>=4.5,<5" "xgboost>=2.1,<4" "catboost>=1.2,<2"
+        run: python -m pip install --disable-pip-version-check "boto3>=1.35,<2" "duckdb>=1.1,<2" "numpy>=1.26,<3" "pandas>=2.2,<3" "scikit-learn>=1.5,<2" "joblib>=1.4,<2" "lightgbm>=4.5,<5" "xgboost>=2.1,<4" "catboost>=1.2,<2" "matplotlib>=3.8,<4"
+      - name: Compile modelling and inference scripts
+        run: python -m compileall -q scripts
       - name: Train models, calibrate, evaluate and publish artifacts
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
