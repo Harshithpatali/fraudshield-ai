@@ -113,7 +113,7 @@ def load_features(paths):
             df[col] = df[col].astype("category").cat.codes.astype("int32")
             cat_cols.append(col)
         elif pd.api.types.is_bool_dtype(df[col]):
-            df[col] = df[col].astype("int8")
+            df[col] = df[col].astype("float32")
         else:
             df[col] = pd.to_numeric(df[col], errors="coerce")
     df = df.replace([np.inf, -np.inf], np.nan)
