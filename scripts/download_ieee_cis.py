@@ -16,10 +16,11 @@ EXPECTED = {
 
 
 def main() -> None:
+    api_token = os.getenv("KAGGLE_API_TOKEN")
     username = os.getenv("KAGGLE_USERNAME")
     key = os.getenv("KAGGLE_KEY")
-    if not username or not key:
-        raise RuntimeError("KAGGLE_USERNAME and KAGGLE_KEY must be configured as Actions secrets")
+    if not api_token and not (username and key):
+        raise RuntimeError("Configure KAGGLE_API_TOKEN, or both legacy secrets KAGGLE_USERNAME and KAGGLE_KEY")
 
     root = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "ieee-cis"
     data_dir = Path(os.environ.get("DATA_DIR", root / "data"))
