@@ -77,14 +77,31 @@ Never commit credentials or paste them into logs. Keep the R2 bucket private and
 
 The workflow checks all four expected CSVs, scans their full contents, validates required columns and unique non-null transaction IDs, checks identity-to-transaction relationships and train/test ID separation, and verifies Parquet row/column parity. It uploads source CSVs only after source validation succeeds. Uploads are checked with R2 object metadata requests.
 
+## Fraud modelling pipeline
+
+The modelling workflow is separate from data acquisition and reads only the validated Parquet objects from private R2.
+
+- Run **Actions → FraudShield model training and evaluation → Run workflow**.
+- The primary split is chronological by `TransactionDT`: 70% training window, 15% calibration window, 15% final holdout. The training window is internally divided for early stopping, so the calibration and final holdout do not control tree selection.
+- A separate 80/20 stratified LightGBM diagnostic is reported for comparison only; it is not used to choose the champion because random splitting mixes earlier and later transactions.
+- Models: LightGBM, XGBoost and CatBoost, with bounded CPU thread usage.
+- Feature controls: left-join identity fields by TransactionID, drop columns with at least 99.5% missingness, derive relative-time fields, and exclude TransactionID from model inputs. No target-derived or future aggregate features are created.
+- Calibration: isotonic regression fitted only on the chronological calibration window.
+- Evaluation: ROC-AUC, average precision (PR-AUC), precision, recall, Brier score, log loss, confusion matrix and cost-weighted error.
+- Threshold: selected on the calibration window using configurable false-positive and false-negative costs. Defaults (1 and 10) are illustrative relative units, not claims about a real issuer's economics.
+- Outputs: model bundles and a JSON evaluation report are uploaded to `models/ieee-cis/<run-id>/` in private R2. No trained model or competition data is committed to Git.
+
+The competition test file is deliberately not scored in this milestone: a shared, train/test feature builder and inference parity checks must be completed before generating predictions.
+
 ## Current status
 
 - [x] Private R2 bucket provisioned
-- [x] Repository scaffold and pipeline committed
-- [x] R2 connectivity verified by the separate connectivity workflow
-- [ ] Add a valid Kaggle API token (or legacy key pair) and accept competition rules
-- [ ] Execute full source download, validation, Parquet conversion and R2 upload
-- [ ] Build leakage-safe model baselines and evaluation
+- [x] Authorized Kaggle download and full source validation completed
+- [x] Four raw CSVs and four ZSTD Parquet files uploaded and verified in private R2
+- [x] Manifest and validation report published to private R2
+- [x] Chronological modelling workflow and stratified diagnostic added
+- [ ] Execute model training and inspect measured results
+- [ ] Build and validate shared train/test inference feature generation
 
 ## Dataset
 
