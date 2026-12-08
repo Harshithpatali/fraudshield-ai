@@ -7,56 +7,78 @@ A reproducible fraud-detection research and engineering project built around the
 - Dataset files are obtained by the repository owner from Kaggle under the competition's terms.
 - Do not commit raw or processed competition data, credentials, or private model artifacts to Git.
 - Raw and processed data belong in the private Cloudflare R2 bucket `fraudshield-ieee-cis`.
-- GitHub Actions should transfer data and run validation; model results must be measured and reported, never fabricated.
+- GitHub Actions transfers data and runs full-file validation; model results must be measured and reported, never fabricated.
 
-## Architecture
+## Data pipeline
 
 ```text
-Kaggle (owner-authorized download)
+Kaggle competition download (authorized credentials)
         |
         v
-GitHub Actions (secure acquisition + validation)
+GitHub Actions (download + archive checks)
         |
         v
-Cloudflare R2: raw/ -> processed/ -> features/ -> models/ -> reports/
+Full CSV validation (schema, row counts, IDs, target, checksums)
         |
         v
-Leakage-safe training and evaluation (later milestone)
+Cloudflare R2: raw/ieee-cis/
+        |
+        v
+DuckDB conversion to ZSTD Parquet + parity checks
+        |
+        v
+Cloudflare R2: processed/ieee-cis/
+        |
+        +--> manifests/ieee-cis/<run-id>/manifest.json
+        +--> reports/ieee-cis/<run-id>/validation_report.json
 ```
 
-## R2 layout
+## R2 object layout
 
 ```text
 raw/ieee-cis/
 processed/ieee-cis/
+manifests/ieee-cis/<run-id>/
+reports/ieee-cis/<run-id>/
 features/
 models/
 predictions/
-reports/
-manifests/
 ```
 
-## GitHub Actions secrets
+## Required GitHub Actions secrets
 
-R2 connectivity workflow expects:
+Add these under **Settings → Secrets and variables → Actions → New repository secret**.
 
+Kaggle:
+- `KAGGLE_USERNAME`
+- `KAGGLE_KEY`
+
+Cloudflare R2:
 - `R2_ACCOUNT_ID`
 - `R2_ACCESS_KEY_ID`
 - `R2_SECRET_ACCESS_KEY`
-- `R2_BUCKET_NAME`
-- `R2_ENDPOINT`
-- `R2_REGION`
+- `R2_BUCKET_NAME` (value: `fraudshield-ieee-cis`)
+- `R2_ENDPOINT` (value: `https://<ACCOUNT_ID>.r2.cloudflarestorage.com`)
+- `R2_REGION` (value: `auto`)
 
-The bucket should remain private. Use a bucket-scoped R2 token with only the required object permissions.
+Never commit credentials or paste them into logs. Keep the R2 bucket private and use a bucket-scoped token with the minimum required object permissions.
+
+## Run the pipeline
+
+1. Accept the competition rules and confirm your Kaggle account can access the data: https://www.kaggle.com/competitions/ieee-fraud-detection
+2. Add the two Kaggle secrets and verify the six R2 secrets are present.
+3. Open **Actions → IEEE-CIS download, validate, Parquet and R2 → Run workflow**.
+4. Review the run summary and the JSON manifest/report written to R2.
+
+The workflow checks all four expected CSVs, scans their full contents, validates required columns and unique non-null transaction IDs, checks identity-to-transaction relationships and train/test ID separation, and verifies Parquet row/column parity. It uploads source CSVs only after source validation succeeds. Uploads are checked with R2 object metadata requests.
 
 ## Current status
 
 - [x] Private R2 bucket provisioned
-- [x] Initial repository scaffold
-- [ ] Verify GitHub Actions → R2 connectivity
-- [ ] Configure Kaggle API credentials for authorized download
-- [ ] Validate source files and publish a data manifest
-- [ ] Convert validated data to Parquet in R2
+- [x] Repository scaffold and pipeline committed
+- [x] R2 connectivity verified by the separate connectivity workflow
+- [ ] Add Kaggle API secrets and accept competition rules
+- [ ] Execute full source download, validation, Parquet conversion and R2 upload
 - [ ] Build leakage-safe model baselines and evaluation
 
 ## Dataset
