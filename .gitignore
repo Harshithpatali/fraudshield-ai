@@ -1,0 +1,28 @@
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+kaggle.json
+
+# Competition data and generated artifacts
+data/
+artifacts/
+*.csv
+*.parquet
+*.feather
+*.pkl
+*.joblib
+*.model
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Notebooks
+.ipynb_checkpoints/
