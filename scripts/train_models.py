@@ -74,15 +74,9 @@ def load_features(paths):
         SELECT column_name FROM (DESCRIBE SELECT * FROM ident)
         WHERE column_name <> 'TransactionID'
     """).fetchall()
-    all_columns = [r[0] for r in joined_columns]
     # Remove columns that are effectively empty using training data only.
     tx_cols = [r[0] for r in con.execute("DESCRIBE tx").fetchall()]
     id_cols = [r[0] for r in con.execute("DESCRIBE ident").fetchall() if r[0] != "TransactionID"]
-    missing_expr = []
-    for col in tx_cols + id_cols:
-        escaped = '"' + col.replace('"', '""') + '"'
-        source = "t" if col in tx_cols else "i"
-        missing_expr.append(f"AVG(CASE WHEN {source}.{escaped} IS NULL THEN 1.0 ELSE 0.0 END) AS m_{len(missing_expr)}")
     # Compute missingness after join to account for absent identity records.
     expressions = []
     for col in tx_cols + id_cols:
@@ -205,18 +199,22 @@ def main():
     if len(np.unique(y)) != 2:
         raise ValueError("Training target must contain both classes")
     train_idx, calibration_idx, test_idx = chronological_indices(times)
-    y_train, y_cal, y_test = y[train_idx], y[calibration_idx], y[test_idx]
+    early_cut = int(len(train_idx) * 0.90)
+    fit_idx, early_idx = train_idx[:early_cut], train_idx[early_cut:]
+    y_fit, y_early = y[fit_idx], y[early_idx]
+    y_cal, y_test = y[calibration_idx], y[test_idx]
     if min(y_train.sum(), y_cal.sum(), y_test.sum()) < 20:
         raise ValueError("Insufficient fraud examples in one chronological split; inspect temporal coverage")
     scale = float((len(y_train) - y_train.sum()) / max(y_train.sum(), 1))
-    X_train, X_cal, X_test = X.iloc[train_idx], X.iloc[calibration_idx], X.iloc[test_idx]
+    X_fit, X_early = X.iloc[fit_idx], X.iloc[early_idx]
+    X_cal, X_test = X.iloc[calibration_idx], X.iloc[test_idx]
     report = {
         "project": "FraudShield AI",
         "dataset": "IEEE-CIS Fraud Detection",
         "run_id": RUN_ID,
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "validation_strategy": "chronological 70/15/15 split ordered by TransactionDT",
-        "split_rows": {"train": len(train_idx), "calibration": len(calibration_idx), "test": len(test_idx)},
+        "split_rows": {"fit": len(fit_idx), "early_stopping": len(early_idx), "calibration": len(calibration_idx), "test": len(test_idx)},
         "split_fraud_counts": {"train": int(y_train.sum()), "calibration": int(y_cal.sum()), "test": int(y_test.sum())},
         "features": {"retained_columns_before_target_and_id_drop": retained_columns, "model_feature_count": int(X.shape[1]), "dropped_missingness_threshold": 0.995, "categorical_columns_encoded": cat_cols},
         "cost_assumptions": {"false_positive_cost": FP_COST, "false_negative_cost": FN_COST, "note": "Illustrative relative cost units; replace with business-approved values."},
@@ -225,14 +223,14 @@ def main():
     }
     models = build_models(scale)
     for name, model in models.items():
-        print(f"Training {name} on {len(train_idx):,} rows and {X.shape[1]} features")
+        print(f"Training {name} on {len(fit_idx):,} fit rows and {X.shape[1]} features")
         if name == "lightgbm":
-            model.fit(X_train, y_train, eval_set=[(X_cal, y_cal)], callbacks=[early_stopping(100, verbose=False), log_evaluation(0)])
+            model.fit(X_fit, y_fit, categorical_feature=cat_cols, eval_set=[(X_early, y_early)], callbacks=[early_stopping(100, verbose=False), log_evaluation(0)])
         elif name == "xgboost":
             model.set_params(early_stopping_rounds=100)
-            model.fit(X_train, y_train, eval_set=[(X_cal, y_cal)], verbose=False)
+            model.fit(X_fit, y_fit, eval_set=[(X_early, y_early)], verbose=False)
         else:
-            model.fit(X_train, y_train, eval_set=(X_cal, y_cal), early_stopping_rounds=100, verbose=False)
+            model.fit(X_fit, y_fit, cat_features=[X.columns.get_loc(c) for c in cat_cols], eval_set=(X_early, y_early), early_stopping_rounds=100, verbose=False)
         raw_cal = model.predict_proba(X_cal)[:, 1]
         # Isotonic calibration is fitted only on the middle chronological slice.
         calibrator = IsotonicRegression(out_of_bounds="clip")
@@ -254,24 +252,25 @@ def main():
     # Primary ranking is PR-AUC, appropriate for a rare positive class; cost is secondary.
     winner = max(report["models"], key=lambda n: report["models"][n]["test_metrics_at_cost_threshold"]["pr_auc_average_precision"])
     report["best_model"] = winner
-    report["stratified_diagnostic"] = "A separate stratified holdout is not used for model selection; chronological holdout is primary to avoid optimistic random-split estimates."
+    strat_train, strat_valid = train_test_split(np.arange(len(y)), test_size=0.20, random_state=SEED, stratify=y)
+    strat_model = LGBMClassifier(objective="binary", n_estimators=700, learning_rate=0.04, num_leaves=31, min_child_samples=80, subsample=0.85, colsample_bytree=0.85, reg_lambda=5.0, scale_pos_weight=scale, random_state=SEED, n_jobs=THREADS, verbosity=-1)
+    strat_model.fit(X.iloc[strat_train], y[strat_train], categorical_feature=cat_cols)
+    strat_prob = strat_model.predict_proba(X.iloc[strat_valid])[:, 1]
+    report["stratified_diagnostic"] = {
+        "purpose": "Random stratified benchmark only; not used for model selection because it mixes earlier and later transactions.",
+        "split_rows": {"train": int(len(strat_train)), "validation": int(len(strat_valid))},
+        "validation_metrics_at_0.5": metrics(y[strat_valid], strat_prob, 0.5),
+    }
     report_path = WORK / "model_evaluation.json"
     report_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     # Export test scores without exposing training labels; useful for downstream ranking/demo work.
-    test_paths = {}
     test_key = f"processed/{PREFIX}/test_transaction.parquet"
     local_test = WORK / "test_transaction.parquet"
     client.download_file(BUCKET, test_key, str(local_test))
     con = duckdb.connect()
     test_df = con.execute(f"SELECT TransactionID, TransactionDT FROM read_parquet('{str(local_test)}')").df()
     con.close()
-    # Keep only score output for the selected model; inference feature parity is addressed in the next pipeline milestone.
-    best = models[winner]
-    test_scores = pd.DataFrame({
-        "TransactionID": test_df["TransactionID"].astype("int64"),
-        "raw_model_score_note": "Scores are not generated until the full inference feature builder is implemented.",
-    })
-    (WORK / "test_scoring_status.json").write_text(json.dumps({
+        (WORK / "test_scoring_status.json").write_text(json.dumps({
         "status": "deferred",
         "reason": "The current milestone validates model training and evaluation. A shared train/test feature builder is required before producing competition test scores.",
         "selected_model": winner,
