@@ -1,6 +1,6 @@
 name: Actions diagnostic
 
-on:
+"on":
   workflow_dispatch:
   push:
     paths:
