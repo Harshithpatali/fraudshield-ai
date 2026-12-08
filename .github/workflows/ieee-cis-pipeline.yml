@@ -30,6 +30,7 @@ jobs:
 
       - name: Download and extract IEEE-CIS source files
         env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
           DATA_DIR: ${{ runner.temp }}/ieee-cis/data
