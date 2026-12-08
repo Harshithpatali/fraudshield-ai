@@ -49,9 +49,14 @@ predictions/
 
 Add these under **Settings → Secrets and variables → Actions → New repository secret**.
 
-Kaggle:
+Kaggle (preferred current authentication):
+- `KAGGLE_API_TOKEN` — create this at https://www.kaggle.com/settings/api using **Generate New Token**.
+
+Legacy alternative (only if using Kaggle's **Create Legacy API Key**):
 - `KAGGLE_USERNAME`
 - `KAGGLE_KEY`
+
+Important: a modern token beginning with `KGAT_` belongs in `KAGGLE_API_TOKEN`, not `KAGGLE_KEY`. The workflow supports either the modern token or the complete legacy username/key pair.
 
 Cloudflare R2:
 - `R2_ACCOUNT_ID`
@@ -66,7 +71,7 @@ Never commit credentials or paste them into logs. Keep the R2 bucket private and
 ## Run the pipeline
 
 1. Accept the competition rules and confirm your Kaggle account can access the data: https://www.kaggle.com/competitions/ieee-fraud-detection
-2. Add the two Kaggle secrets and verify the six R2 secrets are present.
+2. Add `KAGGLE_API_TOKEN` (recommended) or both legacy Kaggle secrets, and verify the six R2 secrets are present.
 3. Open **Actions → IEEE-CIS download, validate, Parquet and R2 → Run workflow**.
 4. Review the run summary and the JSON manifest/report written to R2.
 
@@ -77,7 +82,7 @@ The workflow checks all four expected CSVs, scans their full contents, validates
 - [x] Private R2 bucket provisioned
 - [x] Repository scaffold and pipeline committed
 - [x] R2 connectivity verified by the separate connectivity workflow
-- [ ] Add Kaggle API secrets and accept competition rules
+- [ ] Add a valid Kaggle API token (or legacy key pair) and accept competition rules
 - [ ] Execute full source download, validation, Parquet conversion and R2 upload
 - [ ] Build leakage-safe model baselines and evaluation
 
