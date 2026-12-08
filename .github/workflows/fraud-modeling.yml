@@ -36,6 +36,16 @@ jobs:
           FALSE_POSITIVE_COST: '1.0'
           FALSE_NEGATIVE_COST: '10.0'
         run: python scripts/train_models.py
+      - name: Verify feature parity and score competition test
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_REGION: ${{ secrets.R2_REGION }}
+          MODEL_THREADS: '2'
+        run: python scripts/score_competition_test.py
       - name: Clean temporary modelling data
         if: always()
         run: python -c "import shutil; shutil.rmtree('work/modeling', ignore_errors=True)"
