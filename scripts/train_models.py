@@ -202,10 +202,11 @@ def main():
     early_cut = int(len(train_idx) * 0.90)
     fit_idx, early_idx = train_idx[:early_cut], train_idx[early_cut:]
     y_fit, y_early = y[fit_idx], y[early_idx]
+    y_train = y[train_idx]
     y_cal, y_test = y[calibration_idx], y[test_idx]
     if min(y_train.sum(), y_cal.sum(), y_test.sum()) < 20:
         raise ValueError("Insufficient fraud examples in one chronological split; inspect temporal coverage")
-    scale = float((len(y_train) - y_train.sum()) / max(y_train.sum(), 1))
+    scale = float((len(y_fit) - y_fit.sum()) / max(y_fit.sum(), 1))
     X_fit, X_early = X.iloc[fit_idx], X.iloc[early_idx]
     X_cal, X_test = X.iloc[calibration_idx], X.iloc[test_idx]
     report = {
