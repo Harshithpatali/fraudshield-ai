@@ -5,6 +5,9 @@ on:
   push:
     paths:
       - ".github/workflows/ieee-cis-pipeline.yml"
+  push:
+    paths:
+      - ".github/workflows/ieee-cis-pipeline.yml"
       - "scripts/prepare_dataset.py"
       - "requirements.txt"
 
