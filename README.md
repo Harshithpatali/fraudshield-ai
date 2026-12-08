@@ -79,19 +79,18 @@ The workflow checks all four expected CSVs, scans their full contents, validates
 
 ## Fraud modelling pipeline
 
-The modelling workflow is separate from data acquisition and reads only the validated Parquet objects from private R2.
+The modelling workflow reads validated Parquet from private R2 and uses a strict chronological protocol:
 
-- Run **Actions → FraudShield model training and evaluation → Run workflow**.
-- The primary split is chronological by `TransactionDT`: 70% training window, 15% calibration window, 15% final holdout. The training window is internally divided for early stopping, so the calibration and final holdout do not control tree selection.
-- A separate 80/20 stratified LightGBM diagnostic is reported for comparison only; it is not used to choose the champion because random splitting mixes earlier and later transactions.
-- Models: LightGBM, XGBoost and CatBoost, with bounded CPU thread usage.
-- Feature controls: left-join identity fields by TransactionID, drop columns with at least 99.5% missingness, derive relative-time fields, and exclude TransactionID from model inputs. No target-derived or future aggregate features are created.
-- Calibration: isotonic regression fitted only on the chronological calibration window.
-- Evaluation: ROC-AUC, average precision (PR-AUC), precision, recall, Brier score, log loss, confusion matrix and cost-weighted error.
-- Threshold: selected on the calibration window using configurable false-positive and false-negative costs. Defaults (1 and 10) are illustrative relative units, not claims about a real issuer's economics.
-- Outputs: model bundles and a JSON evaluation report are uploaded to `models/ieee-cis/<run-id>/` in private R2. No trained model or competition data is committed to Git.
+- 70% earliest transactions for model fitting, with the last 10% of that training window reserved for early stopping.
+- 15% next transactions for model selection, probability calibration and threshold selection.
+- 15% latest transactions held untouched until a single selected champion is frozen.
+- LightGBM, XGBoost and CatBoost are compared using **validation PR-AUC only**. The highest validation PR-AUC determines the champion.
+- Isotonic calibration and cost-based threshold selection use validation predictions only. The false-positive and false-negative costs are configurable illustrative relative units.
+- The final holdout is scored once by the frozen champion. It is not used to choose a model, calibration method or threshold.
+- Final diagnostics include ROC-AUC, PR-AUC, precision, recall, Brier score, log loss, confusion matrix, expected cost, reliability curves and precision at fixed alert volumes (0.5%, 1%, 2%, 5%).
+- The run publishes only the champion bundle, JSON report, reliability-bin data, reliability plot and test-scoring status to a new run-specific prefix under `models/ieee-cis/<run-id>/`. Previous run artifacts are retained for reproducibility; do not overwrite historical runs.
 
-The competition test file is deliberately not scored in this milestone: a shared, train/test feature builder and inference parity checks must be completed before generating predictions.
+Run **Actions → FraudShield model training and evaluation → Run workflow**. A shared train/test inference feature builder and feature-parity checks are still required before competition test predictions can be generated.
 
 ## Current status
 
@@ -99,8 +98,8 @@ The competition test file is deliberately not scored in this milestone: a shared
 - [x] Authorized Kaggle download and full source validation completed
 - [x] Four raw CSVs and four ZSTD Parquet files uploaded and verified in private R2
 - [x] Manifest and validation report published to private R2
-- [x] Chronological modelling workflow and stratified diagnostic added
-- [ ] Execute model training and inspect measured results
+- [x] Validation-only champion selection and frozen-threshold workflow implemented
+- [ ] Run corrected final-holdout evaluation and inspect reliability/cost diagnostics
 - [ ] Build and validate shared train/test inference feature generation
 
 ## Dataset
