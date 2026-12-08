@@ -25,6 +25,7 @@ from sklearn.model_selection import train_test_split
 from lightgbm import LGBMClassifier, early_stopping, log_evaluation
 from xgboost import XGBClassifier
 from catboost import CatBoostClassifier
+from features import build_train_test_features
 
 warnings.filterwarnings("ignore", category=UserWarning)
 BUCKET = os.environ["R2_BUCKET_NAME"]
@@ -51,7 +52,8 @@ def r2_client():
 
 def download_inputs(client):
     paths = {}
-    for name in ("train_transaction.parquet", "train_identity.parquet"):
+    for name in ("train_transaction.parquet", "train_identity.parquet",
+                 "test_transaction.parquet", "test_identity.parquet"):
         key = f"processed/{PREFIX}/{name}"
         local = WORK / name
         client.download_file(BUCKET, key, str(local))
@@ -62,70 +64,11 @@ def download_inputs(client):
 
 
 def load_features(paths):
-    con = duckdb.connect()
-    con.execute(f"SET threads={THREADS}")
-    con.execute("SET memory_limit='5GB'")
-    con.execute(f"SET temp_directory='{(WORK / 'duckdb_tmp').as_posix()}'")
-    tx = str(paths["train_transaction.parquet"]).replace("'", "''")
-    ident = str(paths["train_identity.parquet"]).replace("'", "''")
-    con.execute(f"CREATE VIEW tx AS SELECT * FROM read_parquet('{tx}')")
-    con.execute(f"CREATE VIEW ident AS SELECT * FROM read_parquet('{ident}')")
-    # Identity features are left-joined by TransactionID. Test rows never enter training.
-    joined_columns = con.execute("""
-        SELECT column_name FROM (DESCRIBE SELECT * FROM tx)
-        UNION ALL
-        SELECT column_name FROM (DESCRIBE SELECT * FROM ident)
-        WHERE column_name <> 'TransactionID'
-    """).fetchall()
-    # Remove columns that are effectively empty using training data only.
-    tx_cols = [r[0] for r in con.execute("DESCRIBE tx").fetchall()]
-    id_cols = [r[0] for r in con.execute("DESCRIBE ident").fetchall() if r[0] != "TransactionID"]
-    # Compute missingness after join to account for absent identity records.
-    expressions = []
-    for col in tx_cols + id_cols:
-        escaped = '"' + col.replace('"', '""') + '"'
-        expressions.append(f"AVG(CASE WHEN j.{escaped} IS NULL THEN 1.0 ELSE 0.0 END)")
-    query = "SELECT " + ", ".join(expressions) + " FROM (SELECT t.*, " + ", ".join(
-        f"i.\"{c.replace(chr(34), chr(34)*2)}\"" for c in id_cols
-    ) + " FROM tx t LEFT JOIN ident i USING (TransactionID)) j"
-    ratios = con.execute(query).fetchone()
-    candidates = tx_cols + id_cols
-    keep = [c for c, ratio in zip(candidates, ratios) if c in {"TransactionID", "isFraud", "TransactionDT"} or ratio < 0.995]
-    keep = list(dict.fromkeys(keep))
-    select_cols = ", ".join(f'j."{c.replace(chr(34), chr(34)*2)}"' for c in keep)
-    df = con.execute(
-        f"SELECT {select_cols} FROM (SELECT t.*, " + ", ".join(
-            f'i."{c.replace(chr(34), chr(34)*2)}"' for c in id_cols
-        ) + " FROM tx t LEFT JOIN ident i USING (TransactionID)) j"
-    ).df()
-    con.close()
-    if "isFraud" not in df or "TransactionDT" not in df:
-        raise ValueError("Training data is missing target or time column")
-    df["isFraud"] = pd.to_numeric(df["isFraud"], errors="raise").astype("int8")
-    df["TransactionDT"] = pd.to_numeric(df["TransactionDT"], errors="coerce")
-    df["transaction_hour"] = ((df["TransactionDT"] // 3600) % 24).astype("float32")
-    df["transaction_day"] = (df["TransactionDT"] // 86400).astype("float32")
-    df["transaction_weekday_proxy"] = ((df["TransactionDT"] // 86400) % 7).astype("int8")
-    target = df.pop("isFraud").to_numpy()
-    time_values = df["TransactionDT"].to_numpy()
-    ids = df.pop("TransactionID").to_numpy()
-    df = df.drop(columns=["TransactionDT"])
-    cat_cols = []
-    for col in df.columns:
-        if pd.api.types.is_object_dtype(df[col]) or pd.api.types.is_string_dtype(df[col]):
-            df[col] = df[col].astype("category").cat.codes.astype("int32")
-            cat_cols.append(col)
-        elif pd.api.types.is_bool_dtype(df[col]):
-            df[col] = df[col].astype("float32")
-        else:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-    df = df.replace([np.inf, -np.inf], np.nan)
-    # Tree models handle NaN natively. Keep compact numeric dtypes.
-    for col in df.select_dtypes(include=["float64"]).columns:
-        df[col] = df[col].astype("float32")
-    for col in df.select_dtypes(include=["int64"]).columns:
-        df[col] = pd.to_numeric(df[col], downcast="integer")
-    return df, target, time_values, ids, cat_cols, keep
+    return build_train_test_features(
+        paths["train_transaction.parquet"], paths["train_identity.parquet"],
+        paths["test_transaction.parquet"], paths["test_identity.parquet"],
+        WORK / "features", threads=THREADS,
+    )
 
 
 def chronological_indices(times):
@@ -217,7 +160,7 @@ def cost_at_thresholds(y, prob, thresholds):
 def main():
     client = r2_client()
     paths = download_inputs(client)
-    X, y, times, transaction_ids, cat_cols, retained_columns = load_features(paths)
+    X, y, times, transaction_ids, X_test, test_ids, cat_cols = load_features(paths)
     if len(np.unique(y)) != 2:
         raise ValueError("Training target must contain both classes")
     train_idx, validation_idx, final_idx = chronological_indices(times)
