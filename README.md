@@ -90,7 +90,7 @@ The modelling workflow reads validated Parquet from private R2 and uses a strict
 - Final diagnostics include ROC-AUC, PR-AUC, precision, recall, Brier score, log loss, confusion matrix, expected cost, reliability curves and precision at fixed alert volumes (0.5%, 1%, 2%, 5%).
 - The run publishes only the champion bundle, JSON report, reliability-bin data, reliability plot and test-scoring status to a new run-specific prefix under `models/ieee-cis/<run-id>/`. Previous run artifacts are retained for reproducibility; do not overwrite historical runs.
 
-Run **Actions → FraudShield model training and evaluation → Run workflow**. A shared train/test inference feature builder and feature-parity checks are still required before competition test predictions can be generated.
+Run **Actions → FraudShield model training and evaluation → Run workflow**. The workflow now builds train and test features through the same code, learns categorical vocabularies from training data only, checks feature names/order/count and transaction-ID separation, then scores the unlabeled competition test set with the validation-fitted calibrator. Predictions are saved privately as `predictions/ieee-cis/<run-id>/competition_predictions.parquet`; no test labels or performance metrics are claimed.
 
 ## Current status
 
@@ -100,7 +100,8 @@ Run **Actions → FraudShield model training and evaluation → Run workflow**. 
 - [x] Manifest and validation report published to private R2
 - [x] Validation-only champion selection and frozen-threshold workflow implemented
 - [ ] Run corrected final-holdout evaluation and inspect reliability/cost diagnostics
-- [ ] Build and validate shared train/test inference feature generation
+- [x] Shared train/test feature builder with train-fitted categorical vocabularies and ordered feature parity checks implemented
+- [ ] Run the new shared-feature training workflow and verify private competition test predictions
 
 ## Dataset
 
