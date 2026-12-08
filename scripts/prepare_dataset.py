@@ -10,7 +10,6 @@ from pathlib import Path
 
 import boto3
 import duckdb
-from botocore.exceptions import ClientError
 
 EXPECTED = {
     "train_transaction.csv": {"required": ["TransactionID", "isFraud", "TransactionDT"], "target": True},
@@ -39,11 +38,14 @@ def main() -> None:
         raise FileNotFoundError(f"Missing required IEEE-CIS files: {missing}")
 
     OUT.mkdir(parents=True, exist_ok=True)
+    duckdb_tmp = OUT / "duckdb_tmp"
+    duckdb_tmp.mkdir(parents=True, exist_ok=True)
     db_path = OUT / "validation.duckdb"
     con = duckdb.connect(str(db_path))
     con.execute("SET memory_limit='5GB'")
     con.execute("SET threads=2")
-    con.execute(f"SET temp_directory='{(OUT / 'duckdb_tmp').as_posix()}'")
+    temp_path = duckdb_tmp.as_posix().replace("'", "''")
+    con.execute(f"SET temp_directory='{temp_path}'")
 
     report = {
         "dataset": "IEEE-CIS Fraud Detection",
