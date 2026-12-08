@@ -12,7 +12,10 @@ import duckdb
 import joblib
 import numpy as np
 import pandas as pd
-from sklearn.calibration import IsotonicRegression
+from sklearn.calibration import IsotonicRegression, calibration_curve
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
 from sklearn.metrics import (
     average_precision_score, brier_score_loss, confusion_matrix,
     log_loss, precision_recall_curve, precision_score, recall_score,
@@ -192,98 +195,160 @@ def build_models(scale_pos_weight):
     }
 
 
+def reliability_table(y, prob, label):
+    frac_pos, mean_pred = calibration_curve(y, prob, n_bins=10, strategy="quantile")
+    return [{"bin": i + 1, "mean_predicted_probability": float(mean_pred[i]),
+             "observed_fraud_rate": float(frac_pos[i]), "rows": None}
+            for i in range(len(frac_pos))]
+
+
+def cost_at_thresholds(y, prob, thresholds):
+    rows = []
+    for threshold in thresholds:
+        pred = prob >= threshold
+        fp = int(np.sum((pred == 1) & (y == 0)))
+        fn = int(np.sum((pred == 0) & (y == 1)))
+        rows.append({"threshold": float(threshold), "false_positives": fp,
+                     "false_negatives": fn, "expected_cost": float(fp * FP_COST + fn * FN_COST),
+                     "alerts": int(pred.sum())})
+    return rows
+
+
 def main():
     client = r2_client()
     paths = download_inputs(client)
     X, y, times, transaction_ids, cat_cols, retained_columns = load_features(paths)
     if len(np.unique(y)) != 2:
         raise ValueError("Training target must contain both classes")
-    train_idx, calibration_idx, test_idx = chronological_indices(times)
+    train_idx, validation_idx, final_idx = chronological_indices(times)
     early_cut = int(len(train_idx) * 0.90)
     fit_idx, early_idx = train_idx[:early_cut], train_idx[early_cut:]
     y_fit, y_early = y[fit_idx], y[early_idx]
-    y_train = y[train_idx]
-    y_cal, y_test = y[calibration_idx], y[test_idx]
-    if min(y_train.sum(), y_cal.sum(), y_test.sum()) < 20:
-        raise ValueError("Insufficient fraud examples in one chronological split; inspect temporal coverage")
+    y_val, y_final = y[validation_idx], y[final_idx]
+    if min(y_fit.sum(), y_early.sum(), y_val.sum(), y_final.sum()) < 20:
+        raise ValueError("Insufficient fraud examples in a chronological partition")
     scale = float((len(y_fit) - y_fit.sum()) / max(y_fit.sum(), 1))
     X_fit, X_early = X.iloc[fit_idx], X.iloc[early_idx]
-    X_cal, X_test = X.iloc[calibration_idx], X.iloc[test_idx]
+    X_val, X_final = X.iloc[validation_idx], X.iloc[final_idx]
     report = {
-        "project": "FraudShield AI",
-        "dataset": "IEEE-CIS Fraud Detection",
-        "run_id": RUN_ID,
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
-        "validation_strategy": "chronological 70/15/15 split ordered by TransactionDT",
-        "split_rows": {"fit": len(fit_idx), "early_stopping": len(early_idx), "calibration": len(calibration_idx), "test": len(test_idx)},
-        "split_fraud_counts": {"train": int(y_train.sum()), "calibration": int(y_cal.sum()), "test": int(y_test.sum())},
-        "features": {"retained_columns_before_target_and_id_drop": retained_columns, "model_feature_count": int(X.shape[1]), "dropped_missingness_threshold": 0.995, "categorical_columns_encoded": cat_cols},
-        "cost_assumptions": {"false_positive_cost": FP_COST, "false_negative_cost": FN_COST, "note": "Illustrative relative cost units; replace with business-approved values."},
-        "models": {},
-        "best_model": None,
+        "project": "FraudShield AI", "dataset": "IEEE-CIS Fraud Detection",
+        "run_id": RUN_ID, "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "protocol": "Chronological 70/15/15. Early stopping uses the final 10% of the 70% training window. Candidate selection, calibration and threshold selection use validation only. The final 15% is evaluated once for the selected champion.",
+        "split_rows": {"fit": int(len(fit_idx)), "early_stopping": int(len(early_idx)),
+                       "validation": int(len(validation_idx)), "final_holdout": int(len(final_idx))},
+        "split_fraud_counts": {"fit": int(y_fit.sum()), "early_stopping": int(y_early.sum()),
+                               "validation": int(y_val.sum()), "final_holdout": int(y_final.sum())},
+        "cost_assumptions": {"false_positive_cost": FP_COST, "false_negative_cost": FN_COST,
+                             "note": "Illustrative relative units; replace with business-approved costs."},
+        "selection_metric": "validation average precision (PR-AUC)",
+        "candidates": {}, "champion": None
     }
     models = build_models(scale)
+    fitted = {}
+    validation_scores = {}
     for name, model in models.items():
-        print(f"Training {name} on {len(fit_idx):,} fit rows and {X.shape[1]} features")
+        print("Training {} on {:,} rows and {} features".format(name, len(fit_idx), X.shape[1]))
         if name == "lightgbm":
-            model.fit(X_fit, y_fit, categorical_feature=cat_cols, eval_set=[(X_early, y_early)], callbacks=[early_stopping(100, verbose=False), log_evaluation(0)])
+            model.fit(X_fit, y_fit, categorical_feature=cat_cols,
+                      eval_set=[(X_early, y_early)],
+                      callbacks=[early_stopping(100, verbose=False), log_evaluation(0)])
         elif name == "xgboost":
             model.set_params(early_stopping_rounds=100)
             model.fit(X_fit, y_fit, eval_set=[(X_early, y_early)], verbose=False)
         else:
-            model.fit(X_fit, y_fit, cat_features=[X.columns.get_loc(c) for c in cat_cols], eval_set=(X_early, y_early), early_stopping_rounds=100, verbose=False)
-        raw_cal = model.predict_proba(X_cal)[:, 1]
-        # Isotonic calibration is fitted only on the middle chronological slice.
-        calibrator = IsotonicRegression(out_of_bounds="clip")
-        cal_prob = calibrator.fit_transform(raw_cal, y_cal)
-        threshold = choose_threshold(y_cal, cal_prob)
-        raw_test = model.predict_proba(X_test)[:, 1]
-        calibrated_test = calibrator.predict(raw_test)
-        result = {
-            "calibration_method": "isotonic",
-            "calibration_slice_metrics_at_0.5": metrics(y_cal, cal_prob, 0.5),
-            "test_metrics_at_0.5": metrics(y_test, calibrated_test, 0.5),
-            "test_metrics_at_cost_threshold": metrics(y_test, calibrated_test, threshold),
-            "cost_selected_threshold": threshold,
-            "best_iteration": int(getattr(model, "best_iteration_", 0) or getattr(model, "tree_count_", 0) or 0),
+            model.fit(X_fit, y_fit, cat_features=[X.columns.get_loc(c) for c in cat_cols],
+                      eval_set=(X_early, y_early), early_stopping_rounds=100, verbose=False)
+        val_raw = model.predict_proba(X_val)[:, 1]
+        validation_scores[name] = val_raw
+        fitted[name] = model
+        report["candidates"][name] = {
+            "validation_roc_auc": float(roc_auc_score(y_val, val_raw)),
+            "validation_pr_auc": float(average_precision_score(y_val, val_raw)),
+            "best_iteration": int(getattr(model, "best_iteration_", 0) or getattr(model, "tree_count_", 0) or 0)
         }
-        report["models"][name] = result
-        joblib.dump({"model": model, "calibrator": calibrator, "feature_columns": list(X.columns), "categorical_columns": cat_cols, "threshold": threshold}, WORK / f"{name}.joblib", compress=3)
-        print(f"{name}: ROC-AUC={result['test_metrics_at_cost_threshold']['roc_auc']:.5f}, PR-AUC={result['test_metrics_at_cost_threshold']['pr_auc_average_precision']:.5f}, recall={result['test_metrics_at_cost_threshold']['recall']:.5f}")
-    # Primary ranking is PR-AUC, appropriate for a rare positive class; cost is secondary.
-    winner = max(report["models"], key=lambda n: report["models"][n]["test_metrics_at_cost_threshold"]["pr_auc_average_precision"])
-    report["best_model"] = winner
-    strat_train, strat_valid = train_test_split(np.arange(len(y)), test_size=0.20, random_state=SEED, stratify=y)
-    strat_model = LGBMClassifier(objective="binary", n_estimators=700, learning_rate=0.04, num_leaves=31, min_child_samples=80, subsample=0.85, colsample_bytree=0.85, reg_lambda=5.0, scale_pos_weight=scale, random_state=SEED, n_jobs=THREADS, verbosity=-1)
-    strat_model.fit(X.iloc[strat_train], y[strat_train], categorical_feature=cat_cols)
-    strat_prob = strat_model.predict_proba(X.iloc[strat_valid])[:, 1]
-    report["stratified_diagnostic"] = {
-        "purpose": "Random stratified benchmark only; not used for model selection because it mixes earlier and later transactions.",
-        "split_rows": {"train": int(len(strat_train)), "validation": int(len(strat_valid))},
-        "validation_metrics_at_0.5": metrics(y[strat_valid], strat_prob, 0.5),
+    winner = max(report["candidates"], key=lambda name: report["candidates"][name]["validation_pr_auc"])
+    champion = fitted[winner]
+    val_raw = validation_scores[winner]
+    calibrator = IsotonicRegression(out_of_bounds="clip")
+    val_calibrated = calibrator.fit_transform(val_raw, y_val)
+    threshold = choose_threshold(y_val, val_calibrated)
+    # Freeze the validation-selected model and threshold before touching the final holdout.
+    final_raw = champion.predict_proba(X_final)[:, 1]
+    final_calibrated = calibrator.predict(final_raw)
+    report["champion"] = {
+        "model": winner,
+        "selection_basis": "validation PR-AUC only",
+        "frozen_threshold": float(threshold),
+        "threshold_selection_basis": "minimum FP_COST*FP + FN_COST*FN on validation calibrated probabilities",
+        "calibration": "IsotonicRegression fitted on validation predictions only",
+        "validation_metrics_at_frozen_threshold": metrics(y_val, val_calibrated, threshold),
+        "final_holdout_metrics_at_frozen_threshold": metrics(y_final, final_calibrated, threshold),
+        "final_holdout_metrics_at_0.5": metrics(y_final, final_calibrated, 0.5),
+        "reliability": {
+            "validation_calibrated": reliability_table(y_val, val_calibrated, "validation"),
+            "final_holdout_calibrated": reliability_table(y_final, final_calibrated, "final_holdout")
+        },
+        "expected_cost_comparison": {
+            "validation": cost_at_thresholds(y_val, val_calibrated, [0.5, threshold]),
+            "final_holdout": cost_at_thresholds(y_final, final_calibrated, [0.5, threshold])
+        }
     }
+    alert_rows = []
+    for pct in (0.5, 1.0, 2.0, 5.0):
+        k = max(1, int(np.ceil(len(final_calibrated) * pct / 100.0)))
+        chosen = np.argpartition(final_calibrated, -k)[-k:]
+        tp = int(y_final[chosen].sum())
+        alert_rows.append({"alert_volume_pct": pct, "alerts": int(k),
+                           "precision_at_volume": float(tp / k),
+                           "fraud_capture_recall_at_volume": float(tp / max(int(y_final.sum()), 1))})
+    report["champion"]["precision_at_fixed_alert_volume"] = alert_rows
+    # Save validation and final-holdout reliability curves for audit.
+    bins = report["champion"]["reliability"]
+    curve_path = WORK / "reliability_curves.png"
+    plt.figure(figsize=(7, 6))
+    plt.plot([0, 1], [0, 1], linestyle="--", label="Perfect calibration")
+    for label, probs, labels in [
+        ("Validation calibrated", val_calibrated, y_val),
+        ("Final holdout calibrated", final_calibrated, y_final)
+    ]:
+        frac, mean = calibration_curve(labels, probs, n_bins=10, strategy="quantile")
+        plt.plot(mean, frac, marker="o", label=label)
+    plt.xlabel("Mean predicted fraud probability")
+    plt.ylabel("Observed fraud frequency")
+    plt.title("Fraud probability reliability")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(curve_path, dpi=160)
+    plt.close()
+    (WORK / "reliability_bins.json").write_text(json.dumps(bins, indent=2) + "\n", encoding="utf-8")
     report_path = WORK / "model_evaluation.json"
     report_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    # Export test scores without exposing training labels; useful for downstream ranking/demo work.
-    test_key = f"processed/{PREFIX}/test_transaction.parquet"
+    joblib.dump({"model": champion, "calibrator": calibrator, "feature_columns": list(X.columns),
+                 "categorical_columns": cat_cols, "threshold": threshold,
+                 "model_name": winner, "validation_pr_auc": report["candidates"][winner]["validation_pr_auc"]},
+                WORK / "champion.joblib", compress=3)
+    test_key = "processed/{}/test_transaction.parquet".format(PREFIX)
     local_test = WORK / "test_transaction.parquet"
     client.download_file(BUCKET, test_key, str(local_test))
     con = duckdb.connect()
-    test_df = con.execute(f"SELECT TransactionID, TransactionDT FROM read_parquet('{str(local_test)}')").df()
+    test_df = con.execute("SELECT TransactionID FROM read_parquet('{}')".format(str(local_test))).df()
     con.close()
     (WORK / "test_scoring_status.json").write_text(json.dumps({
-        "status": "deferred",
-        "reason": "The current milestone validates model training and evaluation. A shared train/test feature builder is required before producing competition test scores.",
-        "selected_model": winner,
-        "test_rows": int(len(test_df)),
+        "status": "deferred", "reason": "Shared train/test inference feature builder and parity checks are required.",
+        "selected_model": winner, "test_rows": int(len(test_df))
     }, indent=2) + "\n", encoding="utf-8")
-    prefix = f"models/{PREFIX}/{RUN_ID}"
-    for path in sorted(WORK.glob("*.joblib")) + [report_path, WORK / "test_scoring_status.json"]:
-        key = f"{prefix}/{path.name}"
+    prefix = "models/{}/{}".format(PREFIX, RUN_ID)
+    artifacts = [WORK / "champion.joblib", report_path, WORK / "reliability_bins.json",
+                 curve_path, WORK / "test_scoring_status.json"]
+    for path in artifacts:
+        key = "{}/{}".format(prefix, path.name)
         client.upload_file(str(path), BUCKET, key)
         client.head_object(Bucket=BUCKET, Key=key)
-        print(f"Uploaded and verified private artifact: {key}")
-    print(json.dumps({"status": "success", "best_model_by_pr_auc": winner, "artifact_prefix": prefix, "evaluation_report": f"{prefix}/model_evaluation.json"}, indent=2))
+        print("Uploaded and verified private artifact: {}".format(key))
+    print(json.dumps({"status": "success", "champion": winner,
+                      "validation_pr_auc": report["candidates"][winner]["validation_pr_auc"],
+                      "final_holdout_pr_auc": report["champion"]["final_holdout_metrics_at_frozen_threshold"]["pr_auc_average_precision"],
+                      "artifact_prefix": prefix, "evaluation_report": "{}/model_evaluation.json".format(prefix)}, indent=2))
 
 
 if __name__ == "__main__":
