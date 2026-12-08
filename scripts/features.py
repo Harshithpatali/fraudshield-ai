@@ -16,13 +16,26 @@ def _quote_identifier(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-def _joined_query(tx_path: Path, identity_path: Path) -> str:
+def _joined_query(
+    tx_path: Path, identity_path: Path, identity_columns: list[str] | None = None
+) -> str:
     tx = str(tx_path.resolve()).replace("'", "''")
     identity = str(identity_path.resolve()).replace("'", "''")
+    available = set(_identity_columns(identity_path))
+    requested = identity_columns if identity_columns is not None else sorted(available)
+    # IEEE-CIS identity fields are not perfectly symmetric across train/test.
+    # Preserve the training schema and represent absent test-side fields as NULL.
+    projections = [
+        f"i.{_quote_identifier(c)} AS {_quote_identifier(c)}"
+        if c in available
+        else f"NULL AS {_quote_identifier(c)}"
+        for c in requested
+    ]
+    suffix = ", " + ", ".join(projections) if projections else ""
     return (
-        f"SELECT t.*, " +
-        ", ".join(f"i.{_quote_identifier(c)}" for c in _identity_columns(identity_path))
-        + f" FROM read_parquet('{tx}') t LEFT JOIN read_parquet('{identity}') i USING (TransactionID)"
+        f"SELECT t.*{suffix} "
+        f"FROM read_parquet('{tx}') t "
+        f"LEFT JOIN read_parquet('{identity}') i USING (TransactionID)"
     )
 
 
@@ -36,13 +49,20 @@ def _identity_columns(identity_path: Path) -> list[str]:
     return cols
 
 
-def _read_joined(tx_path: Path, identity_path: Path, threads: int, temp_dir: Path) -> pd.DataFrame:
+def _read_joined(
+    tx_path: Path,
+    identity_path: Path,
+    threads: int,
+    temp_dir: Path,
+    identity_columns: list[str] | None = None,
+) -> pd.DataFrame:
     con = duckdb.connect()
     con.execute(f"SET threads={threads}")
     con.execute("SET memory_limit='5GB'")
     temp_dir.mkdir(parents=True, exist_ok=True)
     con.execute(f"SET temp_directory='{temp_dir.resolve().as_posix()}'")
-    frame = con.execute(f"SELECT * FROM ({_joined_query(tx_path, identity_path)})").df()
+    query = _joined_query(tx_path, identity_path, identity_columns)
+    frame = con.execute(f"SELECT * FROM ({query})").df()
     con.close()
     return frame
 
@@ -100,8 +120,17 @@ def build_train_test_features(
     threads: int = 2,
 ) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, np.ndarray, pd.DataFrame, list[str], list[str]]:
     """Return aligned X_train/y/time/IDs and X_test/IDs plus feature metadata."""
-    train_raw = _read_joined(train_transaction, train_identity, threads, work_dir / "duckdb_train")
-    test_raw = _read_joined(test_transaction, test_identity, threads, work_dir / "duckdb_test")
+    train_identity_columns = _identity_columns(train_identity)
+    train_raw = _read_joined(
+        train_transaction, train_identity, threads, work_dir / "duckdb_train"
+    )
+    test_raw = _read_joined(
+        test_transaction,
+        test_identity,
+        threads,
+        work_dir / "duckdb_test",
+        identity_columns=train_identity_columns,
+    )
     if "isFraud" not in train_raw or "TransactionDT" not in train_raw:
         raise ValueError("Training transaction data must contain isFraud and TransactionDT")
     if "TransactionDT" not in test_raw or "isFraud" in test_raw:
